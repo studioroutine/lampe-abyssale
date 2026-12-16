@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lampe abyssale — filtre</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: Archivo, system-ui, sans-serif; }
-  canvas { position: absolute; inset: 0; margin: auto; height: 100%; max-width: 100%; aspect-ratio: 9 / 16; display: block; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, sans-serif; }
+  #c { position: absolute; inset: 0; margin: auto; height: 100%; max-width: 100%; aspect-ratio: 9 / 16; display: block; }
   #barre { position: absolute; left: 0; right: 0; bottom: calc(28px + env(safe-area-inset-bottom)); display: flex; gap: 14px; justify-content: center; }
-  button { font: inherit; font-size: 15px; padding: 10px 18px; border-radius: 999px; border: 1px solid #d6aa5a; background: rgba(0,0,0,.5); color: #eee2c8; cursor: pointer; }
+  button { font: inherit; font-size: 16px; padding: 12px 22px; border-radius: 999px; border: 1px solid #d6aa5a; background: rgba(0,0,0,.5); color: #eee2c8; cursor: pointer; }
   button.rec { background: #8a1c12; border-color: #8a1c12; }
-  #info { position: absolute; top: 40%; width: 100%; text-align: center; color: #d6aa5a; font-size: 15px; }
-  video { display: none; }
+  #info { position: absolute; top: 42%; width: 100%; text-align: center; color: #d6aa5a; font-size: 15px; padding: 0 24px; box-sizing: border-box; }
+  video, #test { display: none; }
 </style>
 </head>
 <body>
@@ -24,127 +24,174 @@
 </div>
 <script type="module">
 import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
 
 const CW = 720, CH = 1280;
 const cv = document.getElementById("c"), ctx = cv.getContext("2d");
-const video = document.getElementById("v"), info = document.getElementById("info");
-const lum = document.createElement("canvas"); lum.width = CW; lum.height = CH; const lctx = lum.getContext("2d");
+const info = document.getElementById("info");
+const TEST = new URLSearchParams(location.search).has("test");
 
-// grain pré-calculé
-const grain = document.createElement("canvas"); grain.width = grain.height = 256;
-{ const g = grain.getContext("2d"), d = g.createImageData(256, 256);
-  for (let i = 0; i < d.data.length; i += 4) { const v = Math.random() * 255; d.data[i] = d.data[i+1] = d.data[i+2] = v; d.data[i+3] = 30; }
-  g.putImageData(d, 0, 0); }
+// ---------- source : caméra (ou photo de test) ----------
+let src, srcW, srcH;
+if (TEST) {
+  src = new Image(); src.src = "test/portrait.jpg"; await src.decode();
+  srcW = src.naturalWidth; srcH = src.naturalHeight;
+} else {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    src = document.getElementById("v"); src.srcObject = stream; await src.play();
+  } catch (e) { info.textContent = "Pas d'accès à la caméra. Autorise-la dans les réglages du navigateur, puis recharge la page."; throw e; }
+}
+const dims = () => TEST ? [srcW, srcH] : [src.videoWidth, src.videoHeight];
 
-const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
-video.srcObject = stream; await video.play();
-info.textContent = "Chargement du suivi du visage…";
+info.textContent = "Chargement…";
 const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
 const MODELE = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const opts = d => ({ baseOptions: { modelAssetPath: MODELE, delegate: d }, runningMode: "VIDEO", numFaces: 1, outputFacialTransformationMatrixes: true });
 let marker;
-try { marker = await FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: MODELE, delegate: "GPU" }, runningMode: "VIDEO", numFaces: 1 }); }
-catch (e) { marker = await FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: MODELE, delegate: "CPU" }, runningMode: "VIDEO", numFaces: 1 }); }
+try { marker = await FaceLandmarker.createFromOptions(fileset, opts("GPU")); }
+catch (e) { marker = await FaceLandmarker.createFromOptions(fileset, opts("CPU")); }
 info.textContent = "";
 
-// passage repère vidéo → canvas (recadrage "cover", effet miroir)
-function geo() {
-  const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(CW / vw, CH / vh);
-  return { vw, vh, s, P: (l) => ({ x: CW / 2 + (0.5 - l.x) * vw * s, y: CH / 2 + (l.y - 0.5) * vh * s }) };
+// ---------- textures de matière (bruit) ----------
+function bruit(n, grossier) {
+  const c = document.createElement("canvas"); c.width = c.height = n; const g = c.getContext("2d");
+  g.fillStyle = "#808080"; g.fillRect(0, 0, n, n);
+  for (let i = 0; i < n * n / (grossier ? 6 : 2); i++) {
+    const v = Math.random() * 255 | 0, r = grossier ? 1 + Math.random() * 4 : 0.6 + Math.random();
+    g.fillStyle = `rgba(${v},${v},${v},${grossier ? .35 : .6})`; g.beginPath(); g.arc(Math.random() * n, Math.random() * n, r, 0, 7); g.fill();
+  }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t;
 }
-const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y }), mul = (a, k) => ({ x: a.x * k, y: a.y * k });
-const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-const len = (a) => Math.hypot(a.x, a.y), norm = (a) => mul(a, 1 / (len(a) || 1));
+const texLaine = bruit(256, false), texRoc = bruit(256, true);
+texLaine.repeat.set(12, 1);
 
-// boule : suit sa cible avec un ressort, pour qu'elle balance
-let boule = null, vit = { x: 0, y: 0 };
-const BANDEAU = [162, 21, 54, 103, 67, 109, 10, 338, 297, 332, 284, 251, 389];
+// ---------- le serre-tête, d'après serre_tete_v10.py (repère visage MediaPipe, en cm) ----------
+// Blender : X devant, Y côté, Z haut (m)  →  visage : x côté, y haut, z devant (cm)
+const C = new THREE.Vector3(0, 6.6, -5.6);          // centre de la sangle dans la tête (réglé sur la photo test)
+const RA = 9.8, RB = 8.2;                            // demi-axes de la sangle (avant / côté)
+const b2f = (x, y, z) => new THREE.Vector3(y * 100, z * 100, x * 100).add(C);
 
-function dessineVideo(g, filtre) {
-  const { vw, vh, s } = geo();
+const scene = new THREE.Scene();
+const tete = new THREE.Group(); tete.matrixAutoUpdate = false; scene.add(tete);
+
+const laine = new THREE.MeshStandardMaterial({ color: 0x7a5634, roughness: 1, bumpMap: texLaine, bumpScale: 2, side: THREE.DoubleSide });
+const roc = new THREE.MeshStandardMaterial({ color: 0xb8925c, roughness: 0.92, bumpMap: texRoc, bumpScale: 3 });
+
+// occulteur : la tête cache l'arrière de la sangle
+const occ = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 24), new THREE.MeshBasicMaterial({ colorWrite: false }));
+occ.scale.set(RB - 0.25, 11, RA - 0.35); occ.position.copy(C).add(new THREE.Vector3(0, -2, 0)); occ.renderOrder = -1; tete.add(occ);
+
+// sangle textile (bandeau)
+const gS = new THREE.CylinderGeometry(1, 1, 2.8, 128, 4, true); gS.scale(RB, 1, RA); gS.computeVertexNormals();
+const sangle = new THREE.Mesh(gS, laine); sangle.position.copy(C); tete.add(sangle);
+
+// boîtier en rocaille sur le front
+const gB = new THREE.SphereGeometry(1, 48, 32);
+{ const p = gB.attributes.position, v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i);
+    const k = 1 + 0.10 * Math.sin(v.x * 7 + 1) * Math.sin(v.y * 6) + 0.06 * Math.sin(v.z * 11 + v.x * 5);
+    p.setXYZ(i, v.x * k * 2.6, v.y * k * 2.0, v.z * k * 1.4); }
+  gB.computeVertexNormals(); }
+const boitier = new THREE.Mesh(gB, roc); boitier.position.copy(b2f(0.098 + 0.012, 0, 0.004)); tete.add(boitier);
+
+// bras ondulé, effilé, pivote au niveau du boîtier (léger balancement)
+// porté, le bras est plus court que sur la maquette : il monte du boîtier, s'avance et redescend devant les yeux
+const F = C.clone().add(new THREE.Vector3(0, 0, RA + 1.2));        // devant du boîtier
+const pivot = new THREE.Group(); pivot.position.copy(F).add(new THREE.Vector3(0, 1.2, 0)); tete.add(pivot);
+const BRAS = [[0, 0, 0], [0.6, 1.8, 0.4], [1.9, 2.9, 1.4], [3.0, 2.4, 2.9], [4.3, 3.2, 4.2], [5.0, 1.6, 5.4], [4.5, -0.8, 6.0], [3.7, -3.0, 6.2], [3.4, -4.6, 6.2]]
+  .map(p => new THREE.Vector3(...p));
+const courbe = new THREE.CatmullRomCurve3(BRAS);
+const TS = 120, RS = 14, gA = new THREE.TubeGeometry(courbe, TS, 0.42, RS, false);
+{ const p = gA.attributes.position, v = new THREE.Vector3();
+  for (let i = 0; i <= TS; i++) { const u = i / TS, c = courbe.getPointAt(u), f = 1.1 - 0.7 * Math.pow(u, 0.8);
+    for (let j = 0; j <= RS; j++) { const k = i * (RS + 1) + j; v.fromBufferAttribute(p, k).sub(c).multiplyScalar(f).add(c); p.setXYZ(k, v.x, v.y, v.z); } }
+  gA.computeVertexNormals(); }
+pivot.add(new THREE.Mesh(gA, roc));
+
+// leurre : boule de lumière au bout de la tige
+const posLeurre = new THREE.Vector3(3.4, -5.45, 6.2);
+const leurre = new THREE.Mesh(new THREE.SphereGeometry(0.75, 32, 20), new THREE.MeshBasicMaterial({ color: 0xfff3d0 }));
+leurre.position.copy(posLeurre); pivot.add(leurre);
+const lampe = new THREE.PointLight(0xffc77a, 140, 0, 2); lampe.position.copy(posLeurre); pivot.add(lampe);
+scene.add(new THREE.HemisphereLight(0xc09060, 0x000000, 0.35));
+
+const gl = document.createElement("canvas"); gl.width = CW; gl.height = CH;
+const rend = new THREE.WebGLRenderer({ canvas: gl, alpha: true, antialias: true, preserveDrawingBuffer: true });
+rend.setClearColor(0x000000, 0); rend.outputColorSpace = THREE.SRGBColorSpace;
+rend.toneMapping = THREE.AgXToneMapping; rend.toneMappingExposure = 1.2;
+const cam = new THREE.PerspectiveCamera(63, CW / CH, 1, 10000);
+
+// ---------- calques 2D ----------
+const lum = document.createElement("canvas"); lum.width = CW; lum.height = CH; const lctx = lum.getContext("2d");
+const grain = document.createElement("canvas"); grain.width = grain.height = 256;
+{ const g = grain.getContext("2d"), d = g.createImageData(256, 256);
+  for (let i = 0; i < d.data.length; i += 4) { const v = Math.random() * 255; d.data[i] = d.data[i+1] = d.data[i+2] = v; d.data[i+3] = 28; }
+  g.putImageData(d, 0, 0); }
+
+function cadre() { const [w, h] = dims(), s = Math.max(CW / w, CH / h); return { w, h, s }; }
+function dessineSource(g, filtre) {
+  const { w, h, s } = cadre();
   g.save(); g.filter = filtre; g.translate(CW, 0); g.scale(-1, 1);
-  g.drawImage(video, (CW - vw * s) / 2, (CH - vh * s) / 2, vw * s, vh * s);
-  g.restore();
+  g.drawImage(src, (CW - w * s) / 2, (CH - h * s) / 2, w * s, h * s); g.restore();
 }
+const P = l => { const { w, h, s } = cadre(); return { x: CW / 2 + (0.5 - l.x) * w * s, y: CH / 2 + (l.y - 0.5) * h * s }; };
 
-function image(t) {
-  const res = marker.detectForVideo(video, t);
+let balance = 0, vBal = 0, lacetPrec = null, t0 = performance.now(), dernier = -1;
+
+function image(now) {
+  const t = TEST ? (dernier = dernier + 33) : now;
+  const res = marker.detectForVideo(src, t);
   const L = res.faceLandmarks && res.faceLandmarks[0];
+  const M = res.facialTransformationMatrixes && res.facialTransformationMatrixes[0];
+  const ts = (now - t0) / 1000;
 
-  // grotte : tout est presque noir, teinte ocre
   ctx.globalCompositeOperation = "source-over";
-  dessineVideo(ctx, "brightness(0.13) sepia(0.8) contrast(1.1)");
+  dessineSource(ctx, "brightness(0.12) sepia(0.8) contrast(1.1)");
 
-  if (L) {
-    const { P } = geo();
-    const g = P(L[234]), d = P(L[454]), haut = P(L[10]), menton = P(L[152]), nez = P(L[168]);
-    const fw = len({ x: d.x - g.x, y: d.y - g.y });
-    const u = norm({ x: haut.x - menton.x, y: haut.y - menton.y });      // vers le haut de la tête
-    const r = { x: -u.y, y: u.x };                                       // vers la droite de l'image
-    const front = lerp(haut, P(L[151]), 0.55);
-    const ts = t / 1000;
+  if (L && M) {
+    // pose de la tête
+    tete.matrix.fromArray(M.data); tete.matrixWorldNeedsUpdate = true;
+    const { h, s } = cadre();
+    cam.fov = 2 * Math.atan(Math.tan(31.5 * Math.PI / 180) * Math.min(1, CH / (h * s))) * 180 / Math.PI;
+    cam.updateProjectionMatrix();
 
-    // cible de la boule : devant les yeux, un peu décalée, avec une légère houle
-    const cible = add(add(nez, mul(u, fw * 0.02 + Math.sin(ts * 1.3) * fw * 0.015)), mul(r, fw * 0.10 + Math.sin(ts * 0.9) * fw * 0.02));
-    if (!boule) boule = { ...cible };
-    vit = mul(add(vit, mul({ x: cible.x - boule.x, y: cible.y - boule.y }, 0.12)), 0.8);
-    boule = add(boule, vit);
+    // balancement du bras : ressort poussé par les mouvements de tête
+    const e = new THREE.Euler().setFromRotationMatrix(new THREE.Matrix4().extractRotation(tete.matrix), "YXZ");
+    if (lacetPrec !== null) vBal += (e.y - lacetPrec) * 1.8;
+    lacetPrec = e.y;
+    vBal += (-balance * 0.10); vBal *= 0.86; balance += vBal;
+    pivot.rotation.set(Math.sin(ts * 1.4) * 0.03, balance + Math.sin(ts * 0.9) * 0.04, 0);
 
-    // lumière portée : la vidéo apparaît autour de la boule
+    const flick = 1 + Math.sin(ts * 7) * 0.03 + Math.sin(ts * 13.3) * 0.02;
+    lampe.intensity = 140 * flick;
+    scene.updateMatrixWorld(true);
+
+    // position de la boule à l'écran (miroir)
+    const pw = new THREE.Vector3(); leurre.getWorldPosition(pw); pw.project(cam);
+    const bx = CW - (pw.x + 1) / 2 * CW, by = (1 - pw.y) / 2 * CH;
+    const g = P(L[234]), d = P(L[454]), fw = Math.hypot(d.x - g.x, d.y - g.y);
+
+    // lumière portée sur le visage, centrée entre la boule et le visage
+    const nez = P(L[168]), lx = bx * 0.6 + nez.x * 0.4, ly = by * 0.6 + nez.y * 0.4;
     lctx.globalCompositeOperation = "source-over"; lctx.clearRect(0, 0, CW, CH);
-    const R = fw * 1.35, flick = 1 + Math.sin(ts * 7) * 0.02 + Math.sin(ts * 13) * 0.015;
-    const rg = lctx.createRadialGradient(boule.x, boule.y, 0, boule.x, boule.y, R * flick);
-    rg.addColorStop(0, "rgba(0,0,0,1)"); rg.addColorStop(0.35, "rgba(0,0,0,.75)"); rg.addColorStop(1, "rgba(0,0,0,0)");
+    const R = fw * 1.25 * flick, rg = lctx.createRadialGradient(lx, ly, 0, lx, ly, R);
+    rg.addColorStop(0, "rgba(0,0,0,1)"); rg.addColorStop(0.3, "rgba(0,0,0,.8)"); rg.addColorStop(0.65, "rgba(0,0,0,.25)"); rg.addColorStop(1, "rgba(0,0,0,0)");
     lctx.fillStyle = rg; lctx.fillRect(0, 0, CW, CH);
     lctx.globalCompositeOperation = "source-in";
-    dessineVideo(lctx, "brightness(1.05) sepia(0.55) saturate(1.3) contrast(1.05)");
+    dessineSource(lctx, "brightness(1.15) sepia(0.6) saturate(1.4) contrast(1.08)");
     ctx.drawImage(lum, 0, 0);
 
-    // bandeau textile
-    const pts = BANDEAU.map(i => lerp(P(L[i]), front, 0.08));
-    ctx.lineCap = ctx.lineJoin = "round";
-    ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < pts.length - 1; i++) { const m = lerp(pts[i], pts[i + 1], 0.5); ctx.quadraticCurveTo(pts[i].x, pts[i].y, m.x, m.y); }
-    ctx.lineTo(pts.at(-1).x, pts.at(-1).y);
-    ctx.strokeStyle = "#3a2615"; ctx.lineWidth = fw * 0.085; ctx.stroke();
-    ctx.setLineDash([fw * 0.012, fw * 0.018]); ctx.strokeStyle = "rgba(190,140,80,.45)"; ctx.lineWidth = fw * 0.05; ctx.stroke();
-    ctx.setLineDash([]);
+    // serre-tête 3D
+    rend.render(scene, cam);
+    ctx.save(); ctx.translate(CW, 0); ctx.scale(-1, 1); ctx.drawImage(gl, 0, 0); ctx.restore();
 
-    // boîtier en rocaille sur le front
-    const bx = front, bs = fw * 0.11;
-    ctx.save(); ctx.translate(bx.x, bx.y); ctx.rotate(Math.atan2(r.y, r.x));
-    ctx.beginPath();
-    for (let a = 0; a <= 24; a++) {
-      const th = a / 24 * Math.PI * 2, k = 1 + 0.12 * Math.sin(th * 5 + 1) + 0.07 * Math.sin(th * 9);
-      ctx.lineTo(Math.cos(th) * bs * 1.15 * k, Math.sin(th) * bs * 0.85 * k);
-    }
-    const bg = ctx.createRadialGradient(-bs * .3, -bs * .4, bs * .1, 0, 0, bs * 1.3);
-    bg.addColorStop(0, "#a8895e"); bg.addColorStop(1, "#4a3420");
-    ctx.fillStyle = bg; ctx.fill(); ctx.restore();
-
-    // tige ondulée : monte du boîtier, se recourbe et descend jusqu'à la boule
-    const base = add(bx, mul(u, bs * 0.6));
-    const c1 = add(base, mul(u, fw * 0.55)), c2 = add(boule, add(mul(u, fw * 0.55), mul(r, fw * 0.15)));
-    const N = 60, tige = [];
-    for (let i = 0; i <= N; i++) {
-      const s = i / N, a = 1 - s;
-      const p = { x: a*a*a*base.x + 3*a*a*s*c1.x + 3*a*s*s*c2.x + s*s*s*boule.x, y: a*a*a*base.y + 3*a*a*s*c1.y + 3*a*s*s*c2.y + s*s*s*boule.y };
-      const ond = Math.sin(s * Math.PI * 5 - ts * 2.2) * fw * 0.035 * Math.sin(s * Math.PI);
-      tige.push(add(p, mul(r, ond)));
-    }
-    ctx.beginPath(); tige.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
-    ctx.strokeStyle = "#2a1c10"; ctx.lineWidth = fw * 0.03; ctx.stroke();
-    ctx.strokeStyle = "rgba(200,150,90,.35)"; ctx.lineWidth = fw * 0.01; ctx.stroke();
-
-    // boule de lumière + halo
+    // halo de la boule
     ctx.globalCompositeOperation = "lighter";
-    const hr = fw * 0.5 * flick, hg = ctx.createRadialGradient(boule.x, boule.y, 0, boule.x, boule.y, hr);
-    hg.addColorStop(0, "rgba(255,220,150,.55)"); hg.addColorStop(0.25, "rgba(255,180,90,.18)"); hg.addColorStop(1, "rgba(255,150,60,0)");
-    ctx.fillStyle = hg; ctx.fillRect(boule.x - hr, boule.y - hr, hr * 2, hr * 2);
-    ctx.globalCompositeOperation = "source-over";
-    const br = fw * 0.045, bb = ctx.createRadialGradient(boule.x - br * .3, boule.y - br * .3, 0, boule.x, boule.y, br);
-    bb.addColorStop(0, "#fffbe8"); bb.addColorStop(0.6, "#ffe3a0"); bb.addColorStop(1, "#ffc060");
-    ctx.beginPath(); ctx.arc(boule.x, boule.y, br, 0, Math.PI * 2); ctx.fillStyle = bb; ctx.fill();
-  } else boule = null;
+    const hr = fw * 0.55 * flick, hg = ctx.createRadialGradient(bx, by, 0, bx, by, hr);
+    hg.addColorStop(0, "rgba(255,230,170,.9)"); hg.addColorStop(0.06, "rgba(255,200,120,.5)"); hg.addColorStop(0.3, "rgba(255,160,70,.12)"); hg.addColorStop(1, "rgba(255,140,50,0)");
+    ctx.fillStyle = hg; ctx.fillRect(bx - hr, by - hr, hr * 2, hr * 2);
+  } else lacetPrec = null;
 
   // grain
   ctx.globalCompositeOperation = "overlay";
@@ -156,10 +203,8 @@ function image(t) {
 }
 requestAnimationFrame(image);
 
-// photo
-document.getElementById("photo").onclick = () => cv.toBlob(b => telecharge(b, "lampe-abyssale.png"));
-
-// film
+// ---------- photo / film ----------
+document.getElementById("photo").onclick = () => cv.toBlob(b => partage(b, "lampe-abyssale.png"));
 let rec = null, morceaux = [];
 const btn = document.getElementById("film");
 btn.onclick = () => {
@@ -168,11 +213,10 @@ btn.onclick = () => {
   rec = new MediaRecorder(cv.captureStream(30), { mimeType: type, videoBitsPerSecond: 8e6 });
   morceaux = [];
   rec.ondataavailable = e => morceaux.push(e.data);
-  rec.onstop = () => { telecharge(new Blob(morceaux, { type }), "lampe-abyssale." + (type.includes("mp4") ? "mp4" : "webm")); rec = null; btn.textContent = "Filmer"; btn.classList.remove("rec"); };
+  rec.onstop = () => { partage(new Blob(morceaux, { type }), "lampe-abyssale." + (type.includes("mp4") ? "mp4" : "webm")); rec = null; btn.textContent = "Filmer"; btn.classList.remove("rec"); };
   rec.start(); btn.textContent = "Arrêter"; btn.classList.add("rec");
 };
-async function telecharge(blob, nom) {
-  // sur téléphone : feuille de partage (Enregistrer dans Photos, Instagram…)
+async function partage(blob, nom) {
   const f = new File([blob], nom, { type: blob.type });
   if (navigator.canShare && navigator.canShare({ files: [f] })) {
     try { await navigator.share({ files: [f] }); return; } catch (e) { if (e.name === "AbortError") return; }
