@@ -12,13 +12,20 @@
   button.rec { background: #8a1c12; border-color: #8a1c12; }
   #info { position: absolute; top: 42%; width: 100%; text-align: center; color: #d6aa5a; font-size: 15px; padding: 0 24px; box-sizing: border-box; }
   video, #test { display: none; }
+  #compte { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: #fff3d0; font-size: 160px; font-weight: 300; text-shadow: 0 0 40px rgba(255,190,100,.8); pointer-events: none; }
+  #apercu { position: absolute; inset: 0; z-index: 2; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 18px; background: rgba(0,0,0,.85); }
+  #apercu img { max-height: 70%; max-width: 86%; border-radius: 6px; }
+  #apercu div { display: flex; gap: 14px; }
 </style>
 </head>
 <body>
 <video id="v" playsinline muted></video>
 <canvas id="c" width="720" height="1280"></canvas>
 <div id="info">Autorise la caméra…</div>
+<div id="compte"></div>
+<div id="apercu"><img alt="Photo prise"><div><button id="garder">Enregistrer</button><button id="refaire">Refaire</button></div></div>
 <div id="barre">
+  <button id="delai">⏱ 3 s</button>
   <button id="photo">Photo</button>
   <button id="film">Filmer</button>
 </div>
@@ -219,7 +226,21 @@ function image(now) {
 requestAnimationFrame(image);
 
 // ---------- photo / film ----------
-document.getElementById("photo").onclick = () => cv.toBlob(b => partage(b, "lampe-abyssale.png"));
+// photo avec retardateur (0, 3 ou 10 s) ; ensuite un aperçu, car le partage sur iPhone doit suivre un toucher
+const DELAIS = [3, 10, 0]; let iDelai = 0, enCours = false, photoBlob = null;
+const bDelai = document.getElementById("delai"), compte = document.getElementById("compte"), apercu = document.getElementById("apercu");
+bDelai.onclick = () => { iDelai = (iDelai + 1) % DELAIS.length; bDelai.textContent = DELAIS[iDelai] ? `⏱ ${DELAIS[iDelai]} s` : "⏱ non"; };
+document.getElementById("photo").onclick = async () => {
+  if (enCours) return; enCours = true;
+  compte.style.display = "flex";
+  for (let n = DELAIS[iDelai]; n > 0; n--) { compte.textContent = n; await new Promise(r => setTimeout(r, 1000)); }
+  compte.style.display = "none";
+  photoBlob = await new Promise(r => cv.toBlob(r, "image/png"));
+  apercu.querySelector("img").src = URL.createObjectURL(photoBlob);
+  apercu.style.display = "flex"; enCours = false;
+};
+document.getElementById("garder").onclick = () => { partage(photoBlob, "lampe-abyssale.png"); apercu.style.display = "none"; };
+document.getElementById("refaire").onclick = () => { apercu.style.display = "none"; };
 let rec = null, morceaux = [];
 const btn = document.getElementById("film");
 btn.onclick = () => {
